@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -20,6 +21,9 @@ CONFIG_FILE = Path.home() / ".config" / "ytm-sync" / "config.toml"
 DEFAULT_MUSIC_DIR = Path.home() / "Music"
 VERBOSE = False
 
+# Extra arguments appended to every yt-dlp invocation (set by --ytdlp-arg).
+YTDLP_EXTRA_ARGS: list[str] = []
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -30,9 +34,123 @@ SAFE_ASCII = set(",. -_'!()&+#:;?")
 # Strip edition suffixes like (Deluxe), (Super Deluxe) etc. from album names
 EDITION_RE = re.compile(r"\s*\([^)]*\b[Dd]eluxe\b[^)]*\)", re.IGNORECASE)
 
+# YouTube auto-generates "<Artist> - Topic" channels for label uploads. YTM
+# returns those names for some tracks and the plain artist name for others,
+# which used to create two folders / two song identities for the same media.
+TOPIC_RE = re.compile(r"\s*[-–—]\s*Topic\s*$", re.IGNORECASE)
+
 # Sanitize needs to avoid path traversal: a name that sanitizes to "." or
 # ".." would escape the music directory when used as a Path component.
 _SANITIZE_TRAVERSAL = {".", "..", ""}
+
+
+def clean_text(value) -> str:
+    """Return a trimmed string for API values that may be None/non-string."""
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def normalize_artist(name) -> str:
+    """Canonicalise an artist name.
+
+    Google now exposes auto-generated label channels as ``Artist - Topic``.
+    Treating those as different artists split one song across two folders and
+    caused duplicate downloads. Strip the suffix so both forms compare equal.
+    """
+    name = clean_text(name)
+    name = TOPIC_RE.sub("", name).strip()
+    return name or "Unknown Artist"
+
+
+def primary_artist(name) -> str:
+    """Return the lead artist for identity matching.
+
+    YTM returns the same song with different artist lists depending on the
+    endpoint/release: ``astrid``, ``astrid - Topic``, or
+    ``astrid, FEM&M, Charloux``. The lead artist is stable across all three,
+    so song identity uses it. Do not split well-known band names containing
+    `` & `` (e.g. ``Earth, Wind & Fire``).
+    """
+    name = normalize_artist(name)
+    if " & " in name:
+        return name
+    return name.split(",", 1)[0].strip() or name
+
+
+def artist_names(artists) -> str:
+    """Join a YTM ``artists`` array safely.
+
+    ytmusicapi can return ``None`` (not just a missing key) for unavailable
+    tracks, which previously crashed the whole playlist fetch.
+    """
+    names = []
+    for artist in artists or []:
+        if not isinstance(artist, dict):
+            continue
+        name = normalize_artist(artist.get("name"))
+        if name and name != "Unknown Artist":
+            names.append(name)
+    return ", ".join(names) or "Unknown Artist"
+
+
+def _is_topic_artist(name: str) -> bool:
+    return bool(TOPIC_RE.search(clean_text(name)))
+
+
+def enrich_track_metadata(ytm: YTMusic, tracks: list[dict]) -> int:
+    """Fill in album/artist data that playlist listings omit.
+
+    YouTube Music's playlist endpoint sometimes returns ``album: null`` (and
+    occasionally ``artists: null``) for tracks whose watch page still knows
+    the album. Without this fallback those tracks land in ``Unknown Album``.
+
+    Only missing values are filled; existing artist/album values are never
+    replaced. That avoids churn between single and album releases.
+    """
+    needs = {
+        t.get("video_id") for t in tracks
+        if t.get("video_id") and (
+            not t.get("album")
+            or t.get("artist") in ("", "Unknown Artist")
+        )
+    }
+    if not needs:
+        return 0
+
+    print(f"  Resolving album/artist for {len(needs)} track(s)...")
+    resolved: dict[str, dict] = {}
+    for video_id in sorted(needs):
+        try:
+            data = ytm.get_watch_playlist(videoId=video_id, limit=1) or {}
+            item = next(
+                (x for x in (data.get("tracks") or [])
+                 if isinstance(x, dict) and x.get("videoId") == video_id),
+                None,
+            )
+            if not item:
+                continue
+            album = item.get("album") or {}
+            resolved[video_id] = {
+                "album": clean_text(album.get("name")),
+                "album_id": album.get("id") or "",
+                "artist": artist_names(item.get("artists")),
+            }
+        except Exception:
+            # Best effort: an unavailable track keeps its existing values.
+            continue
+
+    for track in tracks:
+        info = resolved.get(track.get("video_id", ""))
+        if not info:
+            continue
+        if not track.get("album") and info["album"]:
+            track["album"] = info["album"]
+            track["album_id"] = info["album_id"]
+        if track.get("artist") in ("", "Unknown Artist") and info["artist"] != "Unknown Artist":
+            track["artist"] = info["artist"]
+    return len(resolved)
+
 
 def normalize_album(name: str) -> str:
     """Remove edition suffixes like (Deluxe) to avoid duplicate folders.
@@ -59,10 +177,14 @@ def song_key(artist: str, title: str, album_id: str | None = None) -> str:
     and handled in-place (update stored id/metadata, merge playlists) instead
     of being re-downloaded.
 
+    Artist names are normalised first (and reduced to the lead artist) so
+    ``Artist``, ``Artist - Topic``, and ``Artist, Featured`` map to the same
+    song.
+
     `album_id` is kept as an accepted parameter for backwards compatibility
     but ignored — callers should just pass artist + title.
     """
-    return f"{sanitize(artist).lower()} - {sanitize(title).lower()}"
+    return f"{sanitize(primary_artist(artist)).lower()} - {sanitize(clean_text(title)).lower()}"
 
 
 def pl_list(entry: dict) -> list[str]:
@@ -132,19 +254,59 @@ def expand_path(p: str, music_dir: Path) -> Path:
     return (music_dir / p).resolve()
 
 
+def video_id_from_file(filepath: Path) -> str | None:
+    """Read a YouTube video id from an audio file's embedded tags.
+
+    Uses mutagen (fast, header-only) instead of spawning ffprobe for every
+    file. Returns None when no id can be found.
+    """
+    try:
+        import mutagen
+        audio = mutagen.File(str(filepath))
+        if audio is None:
+            return None
+        for key in ("purl", "comment", "description", "synopsis"):
+            value = audio.get(key)
+            if not value:
+                continue
+            if isinstance(value, (list, tuple)):
+                value = " ".join(str(v) for v in value)
+            match = re.search(r"(?:[?&]v=|youtu\.be/)([\w-]{11})", str(value))
+            if match:
+                return match.group(1)
+    except Exception:
+        return None
+    return None
+
+
+def canonical_track_path(track: dict, music_dir: Path) -> Path:
+    """Return the canonical on-disk path for a YTM track dict.
+
+    The folder/file artist uses the LEAD artist only, so metadata variants
+    such as ``Milky`` and ``Milky, PNAU`` map to one stable path instead of
+    creating a second artist folder for the same song.
+    """
+    safe_artist = sanitize(primary_artist(track.get("artist")))
+    safe_album = sanitize(normalize_album(track.get("album") or "Unknown Album"))
+    safe_title = sanitize(clean_text(track.get("title")) or "Unknown")
+    return music_dir / safe_artist / safe_album / f"{safe_artist} - {safe_title}.ogg"
+
+
 def make_track_entry(track: dict, music_dir: Path) -> dict:
     """Build a content.toml entry dict from a YTM track dict."""
-    safe_artist = sanitize(track["artist"])
-    safe_title  = sanitize(track["title"])
-    safe_album  = sanitize(normalize_album(track.get("album") or "Unknown Album"))
-    full = music_dir / safe_artist / safe_album / f"{safe_artist} - {safe_title}.ogg"
+    artist = normalize_artist(track.get("artist"))
+    title = clean_text(track.get("title")) or "Unknown"
+    album = clean_text(track.get("album"))
+    full = canonical_track_path(
+        {"artist": artist, "title": title, "album": album}, music_dir
+    )
     playlists = [track["playlist"]] if track.get("playlist") else []
     return {
-        "youtube_id": track["video_id"],
+        "youtube_id": track.get("video_id", ""),
         "path":       rel_path(full, music_dir),
-        "name":       track["title"],
-        "artist":     track["artist"],
-        "album":      track.get("album", ""),
+        "name":       title,
+        "artist":     artist,
+        "album":      album,
         "album_id":   track.get("album_id", ""),
         "playlists":  playlists,
     }
@@ -488,6 +650,70 @@ def build_song_index(local_tracks: dict[str, list[dict]]) -> dict[str, list[dict
     return index
 
 
+def _entry_path(entry: dict, music_dir: Path) -> Path:
+    return expand_path(entry.get("path", ""), music_dir)
+
+
+def _entry_rank(entry: dict, music_dir: Path) -> tuple:
+    """Sort key for choosing the best surviving copy of one video_id.
+
+    Prefer, in order: a file that exists, a path that is already canonical,
+    an entry still referenced by a playlist (the stale copies left behind by
+    re-releases usually have no playlist), lead-artist-only metadata, a
+    non-empty album, then a stable path string.
+    """
+    path = _entry_path(entry, music_dir)
+    artist = clean_text(entry.get("artist"))
+    expected = canonical_track_path(
+        {"artist": artist, "title": entry.get("name"), "album": entry.get("album")},
+        music_dir,
+    )
+    return (
+        not path.exists(),
+        path != expected,
+        not pl_list(entry),
+        normalize_artist(artist) != primary_artist(artist),
+        not clean_text(entry.get("album")),
+        str(path),
+    )
+
+
+def collapse_duplicate_entries(local_tracks: dict[str, list[dict]],
+                               music_dir: Path,
+                               removed_entries: list[dict] | None = None) -> int:
+    """Merge index entries that describe the same video_id.
+
+    Google now returns ``Artist - Topic`` for some tracks and the plain
+    artist name for others. Older syncs therefore downloaded the same
+    video_id into two folders. This collapses those index duplicates into the
+    best surviving entry and merges their playlist memberships.
+
+    Returns the number of entries removed from the index (files are untouched;
+    ``repair --apply`` and ``dedupe --apply`` handle files). If
+    ``removed_entries`` is provided, the dropped entries are appended to it so
+    a caller can clean up their now-orphaned files.
+    """
+    removed = 0
+    for vid in list(local_tracks.keys()):
+        entries = local_tracks[vid]
+        if len(entries) < 2:
+            continue
+        entries.sort(key=lambda e: _entry_rank(e, music_dir))
+        canonical = entries[0]
+        kept = [canonical]
+        for duplicate in entries[1:]:
+            if duplicate is canonical:
+                continue
+            for playlist in pl_list(duplicate):
+                add_playlist(canonical, playlist)
+            if removed_entries is not None:
+                removed_entries.append(duplicate)
+            removed += 1
+        local_tracks[vid] = kept
+    return removed
+
+
+
 def reconcile_playlists(ytm_tracks: list[dict], local_tracks: dict[str, list[dict]],
                         only_playlists: list[str] | None = None) -> None:
     """Rewrite each local entry's `playlists` to match the LIVE YTM library.
@@ -566,7 +792,7 @@ def fetch_ytm_library(ytm: YTMusic) -> list[dict]:
     truncated = False
     print("  Fetching library playlists...")
     try:
-        playlists = ytm.get_library_playlists(limit=1000)
+        playlists = ytm.get_library_playlists(limit=1000) or []
     except Exception as e:
         print(f"  Failed to fetch library playlists: {e}")
         fetch_ytm_library.failures = ["<library playlists>"]
@@ -579,34 +805,44 @@ def fetch_ytm_library(ytm: YTMusic) -> list[dict]:
 
     for playlist in playlists:
         playlist_id    = playlist.get("playlistId")
-        playlist_title = playlist.get("title", "Unknown Playlist")
+        playlist_title = clean_text(playlist.get("title")) or "Unknown Playlist"
 
-        if not playlist_id or playlist_title == "Liked Songs":
+        # "Liked Songs" was the old name; "Liked Music" is the current one.
+        # It is a normal playlist (id LM) and should sync like any other, so
+        # only skip a genuinely legacy entry if the API still exposes one.
+        if not playlist_id or (playlist_title == "Liked Songs" and playlist_id != "LM"):
             print(f"    Skipping: {playlist_title}")
             continue
 
         print(f"    Fetching: {playlist_title}")
         try:
-            data = ytm.get_playlist(playlist_id, limit=10000)
-            yt_tracks = data.get("tracks", [])
+            data = ytm.get_playlist(playlist_id, limit=10000) or {}
+            # ytmusicapi returns None (not []) for some special/unavailable
+            # playlists. Iterating that used to abort the whole playlist.
+            yt_tracks = data.get("tracks") or []
             if len(yt_tracks) >= 10000:
                 print(f"    Warning: playlist '{playlist_title}' hit limit=10000 — truncated.")
                 truncated = True
             for item in yt_tracks:
+                if not isinstance(item, dict):
+                    continue
                 video_id = item.get("videoId")
-                if video_id:
-                    album = item.get("album") or {}
-                    tracks.append({
-                        "video_id": video_id,
-                        "title":    item.get("title", "Unknown"),
-                        "artist":   ", ".join(a.get("name", "Unknown") for a in item.get("artists", [])),
-                        "album":    album.get("name", ""),
-                        "album_id": album.get("id", ""),
-                        "playlist": playlist_title,
-                    })
+                if not video_id:
+                    continue
+                album = item.get("album") or {}
+                tracks.append({
+                    "video_id": video_id,
+                    "title":    clean_text(item.get("title")) or "Unknown",
+                    "artist":   artist_names(item.get("artists")),
+                    "album":    clean_text(album.get("name")),
+                    "album_id": album.get("id") or "",
+                    "playlist": playlist_title,
+                })
         except Exception as e:
             print(f"    Failed to fetch {playlist_title}: {e}")
             failures.append(playlist_title)
+
+    enrich_track_metadata(ytm, tracks)
 
     fetch_ytm_library.failures = failures  # type: ignore[attr-defined]
     fetch_ytm_library.truncated = truncated  # type: ignore[attr-defined]
@@ -623,10 +859,85 @@ fetch_ytm_library.truncated = False  # type: ignore[attr-defined]
 # Download
 # ---------------------------------------------------------------------------
 
+def _ytdlp_command(video_id: str, tmp_base: Path, title: str, artist: str,
+                   album: str, playlist: str, client: str) -> list[str]:
+    """Build a yt-dlp command for one track.
+
+    Google's SABR experiment made the ``web_embedded``/``web`` clients return
+    no usable audio-only streams. We deliberately let yt-dlp pick its
+    authenticated default client order (which includes ``tv_samsung``) instead
+    of pinning the clients that Google broke.
+    """
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--retries", "3",
+        "--fragment-retries", "3",
+        "--embed-thumbnail",
+        "--embed-metadata",
+        "--extractor-args", f"youtube:player_client={client}",
+        "-f", "bestaudio/best",
+        "-x", "--audio-format", "opus", "--audio-quality", "0",
+        "-w",
+        "-o", f"{tmp_base}.%(ext)s",
+    ]
+    cookie = write_cookie_file()
+    if cookie:
+        cmd += ["--cookies", str(cookie)]
+    # NOTE: yt-dlp has no `--metadata FIELD:VALUE` option (it silently
+    # abbreviates to `--metadata-from-title`). Tags are written reliably with
+    # mutagen in retag_track() after the download finishes.
+    cmd += YTDLP_EXTRA_ARGS
+    cmd.append(f"https://music.youtube.com/watch?v={video_id}")
+    return cmd
+
+
+def _downloaded_candidates(output_dir: Path, tmp_base: Path) -> list[Path]:
+    """Return finished media files produced for one temporary basename."""
+    candidates: list[Path] = []
+    for ext in (".opus", ".ogg", ".m4a", ".webm"):
+        candidates.extend(
+            p for p in output_dir.glob(f"{tmp_base.name}{ext}*")
+            if p.is_file() and p.stat().st_size > 0
+        )
+    # Prefer already-Opus files, then anything else yt-dlp/ffmpeg produced.
+    candidates.sort(key=lambda p: (p.suffix.lower() not in (".opus", ".ogg"), str(p)))
+    return candidates
+
+
+def _finalize_audio(candidate: Path, final_path: Path) -> bool:
+    """Move/convert a downloaded file to the canonical .ogg path."""
+    try:
+        suffix = candidate.suffix.lower()
+        if suffix in (".opus", ".ogg"):
+            final_path.unlink(missing_ok=True)
+            candidate.replace(final_path)
+            return True
+
+        # A muxed/webm fallback is not an Ogg file — remux/convert it.
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(candidate), "-vn", "-c:a", "libopus",
+             "-b:a", "192k", str(final_path)],
+            capture_output=not VERBOSE, timeout=300,
+        )
+        if result.returncode != 0 or not final_path.exists() or final_path.stat().st_size < 1000:
+            final_path.unlink(missing_ok=True)
+            return False
+        candidate.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def download_track(video_id: str, title: str, artist: str, album: str,
-                   playlist: str, music_dir: Path) -> Path | None:
+                   playlist: str, music_dir: Path,
+                   tmp_prefix: str = "_tmp_") -> Path | None:
     """Download a single track via yt-dlp and return the final Path on success."""
-    safe_artist = sanitize(artist)
+    artist = normalize_artist(artist)
+    title = clean_text(title) or "Unknown"
+    album = clean_text(album)
+
+    safe_artist = sanitize(primary_artist(artist))
     safe_album  = sanitize(normalize_album(album or "Unknown Album"))
     safe_title  = sanitize(title)
 
@@ -635,85 +946,76 @@ def download_track(video_id: str, title: str, artist: str, album: str,
 
     filename_base = f"{safe_artist} - {safe_title}"
     final_path    = output_dir / f"{filename_base}.ogg"
-    tmp_base      = output_dir / f"_tmp_{video_id}"
-    url           = f"https://music.youtube.com/watch?v={video_id}"
+    tmp_base      = output_dir / f"{tmp_prefix}{video_id}"
 
-    cmd = [
-        "yt-dlp",
-        "--embed-thumbnail", "--embed-metadata",
-        "--parse-metadata", f":{title}:%(title)s",
-        "--extractor-args", "youtube:player-client=web_embedded,web",
-        "--js-runtimes", "node",
-    ]
-    cookie = write_cookie_file()
-    if cookie:
-        cmd += ["--cookies", str(cookie)]
-    cmd += [
-        "--metadata", f"title={title}",
-        "--metadata", f"artist={artist}",
-        "--metadata", f"album={album}",
-        "--metadata", f"genre={playlist}",
-        "--metadata", f"comment=https://music.youtube.com/watch?v={video_id}",
-        "--metadata", f"purl=https://music.youtube.com/watch?v={video_id}",
-        "-x", "--audio-format", "opus", "--audio-quality", "0",
-        "-w",
-        "-o", f"{tmp_base}.%(ext)s",
-        url,
-    ]
+    # Try yt-dlp's normal client order first; fall back to the single client
+    # that still serves audio-only streams when the default set is A/B tested.
+    last_error = ""
+    for client in ("default", "tv_samsung"):
+        for leftover in output_dir.glob(f"{tmp_base.name}*"):
+            if leftover.is_file():
+                leftover.unlink(missing_ok=True)
 
-    try:
-        result = subprocess.run(cmd, capture_output=not VERBOSE, timeout=300)
+        cmd = _ytdlp_command(video_id, tmp_base, title, artist, album, playlist, client)
+        try:
+            result = subprocess.run(cmd, capture_output=not VERBOSE, timeout=600)
+        except subprocess.TimeoutExpired:
+            last_error = "timed out"
+            continue
+        except Exception as e:
+            last_error = str(e)
+            continue
 
         if result.returncode != 0:
-            if VERBOSE:
-                print(f"    {playlist}: Download failed — {artist} - {title}")
-            else:
-                stderr = result.stderr.decode()
-                if "The downloaded file is empty" in stderr or "Did not get any data blocks" in stderr:
-                    print(f"    {playlist}: Rate limited / empty — {artist} - {title}")
-                else:
-                    print(f"    {playlist}: Download failed — {artist} - {title}: {stderr.strip()}")
-            return None
+            stderr = "" if VERBOSE else result.stderr.decode(errors="replace")
+            last_error = stderr.strip() or f"yt-dlp exited {result.returncode}"
+            if any(marker in stderr for marker in (
+                "SABR", "PO Token", "Requested format is not available",
+                "Conversion failed", "HTTP Error 403",
+            )):
+                continue
+            # A different error (network, unavailable video) won't improve
+            # with another client.
+            break
 
         time.sleep(0.1)
+        candidates = _downloaded_candidates(output_dir, tmp_base)
+        if not candidates:
+            last_error = f"no output file (expected {tmp_base.name}.*)"
+            continue
 
-        ogg_path = None
-        for ext in (".opus", ".ogg", ".webm"):
-            for p in output_dir.glob(f"_tmp_{video_id}{ext}*"):
-                if p.stat().st_size > 0:
-                    ogg_path = p
-                    break
-            if ogg_path:
-                break
+        candidate = candidates[0]
+        if candidate.stat().st_size < 1_000:
+            candidate.unlink(missing_ok=True)
+            last_error = "downloaded file was empty"
+            continue
 
-        if not ogg_path:
-            print(f"    {playlist}: Could not locate downloaded file — {artist} - {title} (expected _tmp_{video_id}.*)")
-            return None
+        if not _finalize_audio(candidate, final_path):
+            last_error = "could not convert download to Opus/Ogg"
+            continue
 
-        if ogg_path.stat().st_size < 1_000:
-            print(f"    {playlist}: File too small, skipping — {artist} - {title}")
-            ogg_path.unlink(missing_ok=True)
-            return None
-
-        if ogg_path != final_path:
-            print(f"    Renaming: {ogg_path.name} -> {final_path.name}")
-            final_path.unlink(missing_ok=True)
-            ogg_path.rename(final_path)
-
-        # Clean only leftover temp files for this video_id — never touch
-        # unrelated .opus/.webm/.webp in the same album directory.
-        for f in output_dir.glob(f"_tmp_{video_id}*"):
+        # Clean only leftovers for this download.
+        for f in output_dir.glob(f"{tmp_base.name}*"):
             if f.is_file() and f != final_path:
                 f.unlink(missing_ok=True)
 
         print(f"    {playlist}: {artist} - {title}")
         if fix_audio_mime_type(final_path):
             print(f"    Converted video/ogg to audio/ogg: {final_path.name}")
+        retag_track(final_path, {
+            "video_id": video_id,
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "genre": "" if playlist == "__GET__" else playlist,
+        })
         return final_path
 
-    except Exception as e:
-        print(f"    {playlist}: Exception — {artist} - {title}: {e}")
-        return None
+    print(f"    {playlist}: Download failed — {artist} - {title}: {last_error}")
+    if "PO Token" in last_error or "SABR" in last_error:
+        print("    Hint: update yt-dlp, or pass a PO token via --ytdlp-arg "
+              "'--extractor-args=youtube:po_token=...'. See README troubleshooting.")
+    return None
 
 
 def fix_audio_mime_type(filepath: Path) -> bool:
@@ -789,10 +1091,19 @@ def retag_track(filepath: Path, track: dict) -> bool:
     """
     try:
         ext = filepath.suffix.lower()
-        url = f"https://music.youtube.com/watch?v={track.get('video_id', '')}"
-        title  = track.get("title", "")
-        artist = track.get("artist", "")
-        album  = track.get("album", "")
+        video_id = track.get("video_id", "")
+        url = f"https://music.youtube.com/watch?v={video_id}" if video_id and not video_id.startswith("local-") else ""
+        title  = clean_text(track.get("title"))
+        artist = normalize_artist(track.get("artist"))
+        album  = clean_text(track.get("album"))
+        genre  = clean_text(track.get("genre"))
+        if not genre:
+            playlists = [p for p in pl_list(track) if p and p != "__GET__"]
+            genre = ", ".join(playlists)
+        if not genre:
+            genre = clean_text(track.get("playlist"))
+            if genre == "__GET__":
+                genre = ""
 
         if ext in (".ogg", ".opus"):
             from mutagen.oggopus import OggOpus
@@ -803,7 +1114,9 @@ def retag_track(filepath: Path, track: dict) -> bool:
                 audio["artist"] = artist
             if album:
                 audio["album"] = album
-            if url and track.get("video_id"):
+            if genre:
+                audio["genre"] = genre
+            if url:
                 audio["comment"] = url
                 audio["purl"] = url
             audio.save()
@@ -820,6 +1133,8 @@ def retag_track(filepath: Path, track: dict) -> bool:
                 audio.tags["\xa9ART"] = artist
             if album:
                 audio.tags["\xa9alb"] = album
+            if genre:
+                audio.tags["\xa9gen"] = genre
             if url:
                 audio.tags["comment"] = url
                 audio.tags["purl"] = url
@@ -835,7 +1150,9 @@ def retag_track(filepath: Path, track: dict) -> bool:
                 audio["artist"] = [artist]
             if album:
                 audio["album"] = [album]
-            if url and track.get("video_id"):
+            if genre:
+                audio["genre"] = [genre]
+            if url:
                 audio["comment"] = [url]
                 audio["purl"] = [url]
             audio.save()
@@ -852,6 +1169,8 @@ def retag_track(filepath: Path, track: dict) -> bool:
             audio["artist"] = artist
         if album:
             audio["album"] = album
+        if genre:
+            audio["genre"] = genre
         audio.save()
         return True
     except Exception as e:
@@ -1074,6 +1393,11 @@ def sync(playlist_filter: str | list[str] | None = None, config: dict | None = N
     if _index_dupes:
         print(f"  Merged {_index_dupes} duplicate index entries (same path, different playlists)")
 
+    _same_media_dupes = collapse_duplicate_entries(local_tracks, music_dir)
+    if _same_media_dupes:
+        print(f"  Merged {_same_media_dupes} duplicate index entries (same video_id, e.g. 'Artist - Topic')")
+        _index_dupes += _same_media_dupes
+
     song_index = build_song_index(local_tracks)
     print(f"  {len(local_tracks)} tracks in content.toml")
 
@@ -1131,6 +1455,15 @@ def sync(playlist_filter: str | list[str] | None = None, config: dict | None = N
         skey = song_key(track.get("artist", ""), track.get("title", ""))
         song_to_tracks[skey].append(track)
 
+    # Live video_id -> local entries. YTM sometimes changes the *title* or
+    # artist spelling of an existing video (e.g. "High" -> "High (feat.
+    # Aleesia)", "Unknown Artist" -> "Kevin MacLeod"), which changes song_key
+    # even though it is the exact same media. video_id is authoritative, so
+    # fall back to it before deciding a track is new.
+    vid_index: dict[str, list[dict]] = {}
+    for vid, entries in local_tracks.items():
+        vid_index.setdefault(vid, []).extend(entries)
+
     # Decide per-song: keep/re-release (in-place) vs download once.
     # to_download holds one representative track per genuinely new song
     # and the full set of playlists that song belongs to.
@@ -1138,12 +1471,22 @@ def sync(playlist_filter: str | list[str] | None = None, config: dict | None = N
     new_song_playlists: dict[str, list[str]] = {}
     # (existing entry, representative live track) for in-place metadata refresh
     to_retag: list[tuple[dict, dict]] = []
+    # (entry, source, destination) for files whose artist/title changed
+    relocate: list[tuple[dict, Path, Path]] = []
     # track how many existing songs gain metadata updates (informational)
     refreshed = 0
 
     for skey, tracks in song_to_tracks.items():
+        rep = tracks[0]
         existing = song_index.get(skey, [])
         on_disk = [e for e in existing if expand_path(e.get("path", ""), music_dir).exists()]
+        if not on_disk:
+            # Same media indexed under a stale song key.
+            on_disk = [
+                e for e in vid_index.get(rep.get("video_id", ""), [])
+                if expand_path(e.get("path", ""), music_dir).exists()
+            ]
+        on_disk.sort(key=lambda e: _entry_rank(e, music_dir))
 
         if on_disk:
             # Already have this song on disk — keep it, don't download.
@@ -1155,35 +1498,66 @@ def sync(playlist_filter: str | list[str] | None = None, config: dict | None = N
             for t in tracks:
                 add_playlist(canonical, t.get("playlist", ""))
 
-            # If YTM now serves this song under a different video_id or
-            # album (re-release), update the stored identity in-place and
-            # queue a re-tag so the file's embedded comment/purl stays in
-            # sync with content.toml (keeps scan/dedupe correct).
-            rep = tracks[0]
+            old_name = clean_text(canonical.get("name"))
+            old_artist = normalize_artist(canonical.get("artist"))
+            old_album = clean_text(canonical.get("album"))
+            old_vid = canonical.get("youtube_id", "")
+            old_album_id = canonical.get("album_id", "")
+            src = _entry_path(canonical, music_dir)
+
             live_vid = rep.get("video_id", "")
-            live_album = rep.get("album", "")
+            live_title = clean_text(rep.get("title"))
+            if not live_title or live_title == "Unknown":
+                live_title = old_name or "Unknown"
+            live_artist = normalize_artist(rep.get("artist"))
+            if live_artist in ("", "Unknown Artist") and old_artist:
+                live_artist = old_artist
+            live_album = clean_text(rep.get("album"))
             live_album_id = rep.get("album_id", "")
-            if (canonical.get("youtube_id") != live_vid
-                    or canonical.get("album_id", "") != live_album_id
-                    or canonical.get("album", "") != live_album):
-                # Only count as a refresh if the id/album actually change;
-                # playlist-only changes were already handled above.
-                if (canonical.get("youtube_id") != live_vid
-                        or canonical.get("album_id", "") != live_album_id):
-                    to_retag.append((canonical, rep))
-                    refreshed += 1
-                canonical["youtube_id"] = live_vid
-                if live_album:
-                    canonical["album"] = live_album
-                if live_album_id is not None:
-                    canonical["album_id"] = live_album_id
+
+            identity_changed = old_name != live_title or old_artist != live_artist
+            metadata_changed = (
+                identity_changed
+                or old_vid != live_vid
+                or (live_album and old_album != live_album)
+                or (live_album_id and old_album_id != live_album_id)
+            )
+            if metadata_changed:
+                # Queue a re-tag so the file's embedded metadata stays in sync
+                # with content.toml (keeps scan/dedupe correct).
+                to_retag.append((canonical, rep))
+                refreshed += 1
+
+            canonical["youtube_id"] = live_vid
+            canonical["name"] = live_title
+            canonical["artist"] = live_artist
+            if live_album:
+                canonical["album"] = live_album
+            if live_album_id is not None:
+                canonical["album_id"] = live_album_id
+
+            # Move the file when Google's artist/title naming changed, or when
+            # an album is now known and the file sits in Unknown Album.
+            # Album-only re-releases keep their current folder to avoid churn.
+            if identity_changed or (
+                "Unknown Album" in Path(canonical.get("path", "")).parts
+                and live_album
+            ):
+                dst = canonical_track_path(
+                    {"artist": canonical.get("artist"),
+                     "title": canonical.get("name"),
+                     "album": canonical.get("album")},
+                    music_dir,
+                )
+                if src != dst and src.exists() and not dst.exists():
+                    relocate.append((canonical, src, dst))
+                    canonical["path"] = rel_path(dst, music_dir)
             continue
 
         # Genuinely new song — download ONCE regardless of how many
         # playlists contain it. Keep one representative track for yt-dlp
         # (which uses the track's playlist as genre); merge all playlists
         # onto the single entry after download.
-        rep = tracks[0]
         to_download.append(rep)
         pls = sorted({t.get("playlist", "") for t in tracks if t.get("playlist", "")})
         new_song_playlists[skey] = pls
@@ -1231,18 +1605,29 @@ def sync(playlist_filter: str | list[str] | None = None, config: dict | None = N
                 downloaded_paths.append(path)
                 skey = song_key(track.get("artist", ""), track.get("title", ""))
                 vid = track["video_id"]
-                # Collapse any stale entries for this video_id (paths gone).
-                local_tracks[vid] = [
-                    e for e in local_tracks.get(vid, [])
-                    if expand_path(e.get("path", ""), music_dir).exists()
-                ]
+                old_entries = local_tracks.get(vid, [])
                 entry = make_track_entry(track, music_dir)
                 # A new song in multiple playlists gets ONE entry with ALL
                 # its playlists — this is the core fix for the multi-playlist
                 # duplicate that previously produced one entry per playlist.
                 for pl in new_song_playlists.get(skey, []):
                     add_playlist(entry, pl)
-                local_tracks.setdefault(vid, []).append(entry)
+                # Merge memberships from stale entries that described this
+                # exact media under an older title/artist spelling.
+                for old in old_entries:
+                    for pl in pl_list(old):
+                        add_playlist(entry, pl)
+                local_tracks[vid] = [entry]
+                # The fresh download supersedes stale copies of the SAME
+                # video_id (identical media, older metadata/path).
+                for old in old_entries:
+                    old_path = expand_path(old.get("path", ""), music_dir)
+                    if old_path.exists() and old_path != path:
+                        try:
+                            old_path.unlink()
+                            print(f"    removed stale copy {rel_path(old_path, music_dir)}")
+                        except OSError as exc:
+                            print(f"    Warning: could not remove {old_path}: {exc}")
             else:
                 print("  (skipped — download failed)")
 
@@ -1255,6 +1640,17 @@ def sync(playlist_filter: str | list[str] | None = None, config: dict | None = N
                     crop_cover_art(path)
                 except Exception as e:
                     print(f"    Warning: Crop failed for {path.name}: {e}")
+
+    if relocate:
+        print(f"\n  Moving {len(relocate)} track(s) to canonical paths...")
+        for entry, src, dst in relocate:
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(dst))
+                print(f"    moved {rel_path(src, music_dir)} -> {rel_path(dst, music_dir)}")
+            except OSError as exc:
+                print(f"    Warning: could not move {src}: {exc}")
+                entry["path"] = rel_path(src, music_dir)
 
     # Re-tag existing files whose id/album changed (re-release).
     if to_retag:
@@ -1296,7 +1692,7 @@ def scan_library(config: dict | None = None) -> None:
         vid = track.get("video_id")
         if vid:
             ytm_by_id[vid] = track
-        key = f"{sanitize(track['artist']).lower()} - {sanitize(track['title']).lower()}"
+        key = song_key(track.get("artist", ""), track.get("title", ""))
         ytm_by_name.setdefault(key, []).append(track)
 
     def youtube_id_from_file(filepath: Path) -> str | None:
@@ -1336,7 +1732,10 @@ def scan_library(config: dict | None = None) -> None:
         for album_dir in sorted(artist_dir.iterdir()):
             if not album_dir.is_dir() or album_dir.name.startswith("."):
                 continue
-            for track_file in sorted(album_dir.glob("*.ogg")):
+            for track_file in sorted(
+                p for ext in ("*.ogg", "*.opus", "*.m4a", "*.flac")
+                for p in album_dir.glob(ext)
+            ):
                 rp = rel_path(track_file, music_dir)
                 if rp in known_paths:
                     continue
@@ -1344,6 +1743,8 @@ def scan_library(config: dict | None = None) -> None:
                 vid = youtube_id_from_file(track_file)
                 stem = track_file.stem
                 artist, title = stem.split(" - ", 1) if " - " in stem else ("Unknown", stem)
+                artist = normalize_artist(artist)
+                title = clean_text(title) or stem
 
                 match = None
                 if vid and vid in ytm_by_id:
@@ -1351,8 +1752,7 @@ def scan_library(config: dict | None = None) -> None:
                     # Only trust the YTM match if it actually describes THIS file
                     # (same artist + title). YTM can report a different track
                     # under a recycled id, which previously corrupted metadata.
-                    if (sanitize(cand.get("artist", "")).lower() == sanitize(artist).lower()
-                            and sanitize(cand.get("title", "")).lower() == sanitize(title).lower()):
+                    if song_key(cand.get("artist", ""), cand.get("title", "")) == song_key(artist, title):
                         match = cand
 
                 if not match:
@@ -1396,12 +1796,275 @@ def scan_library(config: dict | None = None) -> None:
                     add_playlist(existing, pl_name)
                 known_paths.add(rp)
 
+    collapse_duplicate_entries(tracks, music_dir)
     count = sum(len(v) for v in tracks.values())
     print(f"\n  Found {count} tracks")
     if count:
         write_content_toml(music_dir, tracks)
     else:
         print("  No tracks found.")
+
+
+# ---------------------------------------------------------------------------
+# Repair / audit
+# ---------------------------------------------------------------------------
+
+def repair_library(apply: bool = False, config: dict | None = None) -> None:
+    """Normalise metadata and consolidate legacy ``Artist - Topic`` folders.
+
+    Google's auto-generated Topic channels used to produce a second artist
+    folder and a second file for the same video. This command:
+
+    1. normalises ``Artist - Topic`` to ``Artist`` and cleans whitespace,
+    2. collapses duplicate index entries for the same video_id,
+    3. moves affected files to their canonical ``Artist/Album/Artist - Title.ogg``
+       path when the destination does not already exist,
+    4. removes orphaned files whose video_id is already safely indexed (for
+       example leftover ``Artist - Topic`` copies) and empty legacy folders,
+    5. merges playlist memberships and regenerates ``.m3u8`` files.
+
+    Dry-run by default; pass ``--apply`` to move files and rewrite the index.
+    Files that cannot be identified, or whose only copy is missing, are never
+    deleted.
+    """
+    if config is None:
+        config = load_config()
+    music_dir = get_music_dir(config)
+
+    print("YTM-Sync Repair")
+    print("=" * 40)
+    print(f"\n  Music path: {music_dir}")
+
+    local_tracks = get_local_tracks(load_content_toml(music_dir))
+    if not local_tracks:
+        print("  No content.toml entries found. Run 'scan' or 'sync' first.")
+        return
+
+    changed_metadata = 0
+    needs_move: set[int] = set()
+    for entries in local_tracks.values():
+        for entry in entries:
+            old_artist = entry.get("artist", "")
+            old_name = entry.get("name", "")
+            old_album = entry.get("album", "")
+            old_path = entry.get("path", "")
+            entry["artist"] = normalize_artist(old_artist)
+            entry["name"] = clean_text(old_name) or "Unknown"
+            entry["album"] = clean_text(old_album)
+            if (entry["artist"], entry["name"], entry["album"]) != (
+                    old_artist, old_name, old_album):
+                changed_metadata += 1
+            # Only relocate entries affected by Google's naming changes:
+            # Topic channels, or files stuck in Unknown Album when the album
+            # is now known. Avoid churn from harmless case/title differences.
+            if _is_topic_artist(old_artist) or (
+                "Unknown Album" in Path(old_path).parts and clean_text(old_album)
+            ):
+                needs_move.add(id(entry))
+
+    removed_entries: list[dict] = []
+    removed = collapse_duplicate_entries(local_tracks, music_dir, removed_entries)
+
+    moves: list[tuple[dict, Path, Path]] = []
+    conflicts = 0
+    for entries in local_tracks.values():
+        for entry in entries:
+            if id(entry) not in needs_move:
+                continue
+            src = _entry_path(entry, music_dir)
+            dst = canonical_track_path(
+                {"artist": entry.get("artist"), "title": entry.get("name"),
+                 "album": entry.get("album")},
+                music_dir,
+            )
+            if src == dst:
+                entry["path"] = rel_path(dst, music_dir)
+                continue
+            if not src.exists():
+                # Stale index path: point at the canonical location so a later
+                # sync downloads to the right place.
+                entry["path"] = rel_path(dst, music_dir)
+                continue
+            if dst.exists():
+                conflicts += 1
+                # Keep the existing canonical file; the stale copy is left for
+                # `dedupe` so this command never destroys a distinct release.
+                continue
+            entry["path"] = rel_path(dst, music_dir)
+            moves.append((entry, src, dst))
+
+    # Orphaned files: on disk but no longer referenced by content.toml (for
+    # example old Topic folders whose index entry was collapsed into the
+    # canonical copy). Only flag audio whose video_id is already safely
+    # indexed, plus leftover `_tmp_` downloads. Unrecognised files are left
+    # alone so user-added music is never deleted.
+    referenced = {
+        _entry_path(e, music_dir).resolve()
+        for entries in local_tracks.values() for e in entries
+        if _entry_path(e, music_dir).exists()
+    }
+    removed_paths = {
+        expand_path(e.get("path", ""), music_dir).resolve()
+        for e in removed_entries
+    }
+    indexed_paths: dict[str, Path] = {}
+    for vid, entries in local_tracks.items():
+        if not vid or vid.startswith("local-"):
+            continue
+        for e in entries:
+            p = _entry_path(e, music_dir)
+            if p.exists() and p.stat().st_size > 0:
+                indexed_paths.setdefault(vid, p)
+                break
+
+    orphans: list[tuple[Path, str]] = []
+    for path in music_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.name.startswith("_tmp_"):
+            # Leftover download/thumbnail temp file from an interrupted run.
+            orphans.append((path, ""))
+            continue
+        if path.suffix.lower() not in (".ogg", ".opus", ".m4a", ".flac", ".webm"):
+            continue
+        resolved = path.resolve()
+        if resolved in referenced or resolved in removed_paths:
+            continue
+        vid = video_id_from_file(path)
+        if vid and vid in indexed_paths and indexed_paths[vid].resolve() != resolved:
+            orphans.append((path, vid))
+
+    # Prefer the largest copy of the same media (same video_id): older syncs
+    # sometimes downloaded a lower-bitrate version. `_tmp_` files are never
+    # promoted because they may be partial downloads.
+    promotions: list[tuple[Path, Path, str]] = []
+    orphan_deletes: list[tuple[Path, str]] = []
+    orphans_by_vid: dict[str, list[Path]] = {}
+    for path, vid in orphans:
+        if not vid or path.name.startswith("_tmp_"):
+            orphan_deletes.append((path, vid))
+        else:
+            orphans_by_vid.setdefault(vid, []).append(path)
+    for vid, paths in orphans_by_vid.items():
+        survivor = indexed_paths.get(vid)
+        if survivor is None:
+            orphan_deletes.extend((p, vid) for p in paths)
+            continue
+        best = survivor
+        for candidate in paths:
+            if candidate.stat().st_size > best.stat().st_size:
+                best = candidate
+        if best != survivor:
+            promotions.append((best, survivor, vid))
+        for candidate in paths:
+            if candidate != best:
+                orphan_deletes.append((candidate, vid))
+
+    print(f"\n  Metadata normalised: {changed_metadata} entries")
+    if removed:
+        print(f"  Duplicate index entries merged: {removed}")
+    if removed_entries:
+        print(f"  Orphaned duplicate files: {len(removed_entries)}")
+        for entry in removed_entries:
+            print(f"    REMOVE  {entry.get('path')}  ({entry.get('youtube_id')})")
+    if promotions:
+        print(f"  Better-quality copies to promote: {len(promotions)}")
+        for src, dst, vid in promotions:
+            print(f"    REPLACE {rel_path(dst, music_dir)}")
+            print(f"       with {rel_path(src, music_dir)}  ({vid})")
+    if orphan_deletes:
+        print(f"  Orphaned duplicate/temp files: {len(orphan_deletes)}")
+        for path, vid in orphan_deletes:
+            suffix = f"  ({vid})" if vid else "  (temp)"
+            print(f"    REMOVE  {rel_path(path, music_dir)}{suffix}")
+    if moves:
+        print(f"  Files to move: {len(moves)}")
+        for _entry, src, dst in moves:
+            print(f"    MOVE  {rel_path(src, music_dir)}")
+            print(f"       -> {rel_path(dst, music_dir)}")
+    else:
+        print("  No files need moving.")
+    if conflicts:
+        print(f"  Destination already exists for {conflicts} file(s) — run 'dedupe' to review them.")
+
+    if not apply:
+        if changed_metadata or removed or moves or promotions or orphan_deletes:
+            print("\n  Dry run — no files changed. Re-run with --apply to repair.")
+        else:
+            print("\n  Nothing to repair.")
+        return
+
+    for _entry, src, dst in moves:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            print(f"    moved {rel_path(src, music_dir)} -> {rel_path(dst, music_dir)}")
+        except OSError as exc:
+            print(f"    FAILED {src}: {exc}")
+
+    # Replace an indexed copy with a larger copy of the exact same media
+    # (same video_id), then re-apply the index metadata.
+    for src, dst, vid in promotions:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            print(f"    promoted {rel_path(src, music_dir)} -> {rel_path(dst, music_dir)}")
+            entries = local_tracks.get(vid) or []
+            if entries:
+                entry = entries[0]
+                retag_track(dst, {
+                    "video_id": vid,
+                    "title": entry.get("name", ""),
+                    "artist": entry.get("artist", ""),
+                    "album": entry.get("album", ""),
+                    "playlists": pl_list(entry),
+                })
+        except OSError as exc:
+            print(f"    FAILED {src}: {exc}")
+
+    # Delete files whose index entries were merged into a surviving copy of
+    # the SAME video_id. Only do this when the survivor is safely on disk.
+    for duplicate in removed_entries:
+        vid = duplicate.get("youtube_id", "")
+        survivors = local_tracks.get(vid) or []
+        if not survivors:
+            continue
+        survivor_path = _entry_path(survivors[0], music_dir)
+        duplicate_path = expand_path(duplicate.get("path", ""), music_dir)
+        if duplicate_path == survivor_path or not survivor_path.exists():
+            continue
+        try:
+            if duplicate_path.exists():
+                duplicate_path.unlink()
+                print(f"    deleted {rel_path(duplicate_path, music_dir)}")
+        except OSError as exc:
+            print(f"    FAILED {duplicate_path}: {exc}")
+
+    for path, _vid in orphan_deletes:
+        try:
+            if path.exists():
+                path.unlink()
+                print(f"    deleted {rel_path(path, music_dir)}")
+        except OSError as exc:
+            print(f"    FAILED {path}: {exc}")
+
+    write_content_toml(music_dir, local_tracks)
+    print("\nGenerating playlists...")
+    write_playlists(music_dir, load_content_toml(music_dir).get("tracks", []))
+
+    # Remove now-empty legacy directories, deepest first.
+    for directory in sorted(
+        (p for p in music_dir.rglob("*") if p.is_dir()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    ):
+        if directory.name.startswith("."):
+            continue
+        try:
+            if not any(directory.iterdir()):
+                directory.rmdir()
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1418,14 +2081,17 @@ def dedupe_library(apply: bool = False, config: dict | None = None) -> None:
     1. Index corruption — content.toml lists the same on-disk file more than
        once. Harmless to the files; we just de-duplicate the index by
        merging their `playlists` arrays.
-    2. Stale file copies — two different on-disk files for the same song
-       (same artist/title, e.g. single vs album version). If your library
-       currently lists only ONE of the two video_ids, the other is stale and
-       safe to remove. If BOTH are still live we keep both.
+    2. Same video_id in two folders — Google's ``Artist - Topic`` naming
+       created a second copy of the exact same media. These are always safe
+       to collapse.
+    3. Stale file copies — two different on-disk files for the same song
+       (same normalised artist/title, e.g. single vs album version). If your
+       library currently lists only ONE of the two video_ids, the other is
+       stale and safe to remove. If BOTH are still live we keep both.
 
     Deliberately conservative: NEVER deletes a file unless another on-disk
-    file of the same song (same artist/title) is being kept. Dry-run by
-    default; pass --apply to actually remove files and rewrite
+    file of the same song (same normalised artist/title) is being kept.
+    Dry-run by default; pass --apply to actually remove files and rewrite
     content.toml + playlists.
     """
     if config is None:
@@ -1457,43 +2123,73 @@ def dedupe_library(apply: bool = False, config: dict | None = None) -> None:
         seen_paths[p] = entry
         clean_tracks.append(entry)
 
-    # Cluster on-disk files by (artist, title). Two different albums/releases
-    # of the SAME song share this key; genuinely different songs do not.
+    redundant: list[dict] = []
+    handled: set[int] = set()
+
+    # Same video_id in two folders is unambiguously the same media (this is
+    # what Google's "Artist - Topic" channel naming created). It is safe to
+    # collapse these even when we cannot reach YTM.
+    by_vid: dict[str, list[dict]] = {}
+    for entry in clean_tracks:
+        path = expand_path(entry.get("path", ""), music_dir)
+        vid = entry.get("youtube_id", "")
+        if path.exists() and vid and not vid.startswith("local-"):
+            by_vid.setdefault(vid, []).append(entry)
+
+    for vid, entries in by_vid.items():
+        distinct_paths = {expand_path(e.get("path", ""), music_dir) for e in entries}
+        if len(distinct_paths) < 2:
+            continue
+        # Keep the largest copy of the same media (better encode), then use
+        # the normal rank to break ties (canonical path, playlists, ...).
+        def _size_key(entry: dict) -> tuple:
+            path = expand_path(entry.get("path", ""), music_dir)
+            size = path.stat().st_size if path.exists() else 0
+            return (-size, _entry_rank(entry, music_dir))
+        entries.sort(key=_size_key)
+        keep = entries[0]
+        for duplicate in entries[1:]:
+            for pl in pl_list(duplicate):
+                add_playlist(keep, pl)
+            redundant.append(duplicate)
+            handled.add(id(duplicate))
+
+    # Cluster remaining files by normalised (artist, title). Two different
+    # albums/releases of the SAME song share this key; genuinely different
+    # songs do not. Artist - Topic and Artist now share a key.
     clusters: dict[str, list[dict]] = {}
     for entry in clean_tracks:
+        if id(entry) in handled:
+            continue
         path = expand_path(entry.get("path", ""), music_dir)
         if not path.exists():
             continue
-        key = f"{sanitize(entry.get('artist', '')).lower()} - {sanitize(entry.get('name', '')).lower()}"
+        key = song_key(entry.get("artist", ""), entry.get("name", ""))
         clusters.setdefault(key, []).append(entry)
 
     # Fetch the current YTM library ONCE to learn which video_ids are live.
     live_ids = _current_ytm_ids()
 
-    redundant: list[dict] = []
     if live_ids is None:
-        print("\n  Live YTM IDs unavailable/incomplete — file deletion will be skipped.")
-        print("  Only index deduplication (same path) will be considered.")
-        # Mark no file-level duplicates as redundant; index dupes handled separately.
+        print("\n  Live YTM IDs unavailable/incomplete — only same-video duplicates will be removed.")
     else:
-        for key, entries in sorted(clusters.items()):
+        for _key, entries in sorted(clusters.items()):
             # A cluster is only a duplicate if it has MORE THAN ONE distinct file.
             distinct_paths = {expand_path(e.get("path", ""), music_dir) for e in entries}
             if len(distinct_paths) < 2:
                 continue
 
-            # If every video_id in the cluster is still live in YTM, they are all
-            # legitimately in your library -> keep all, do not delete.
-            ids = {e.get("youtube_id", "") for e in entries}
-            if ids and ids.issubset(live_ids):
+            # Keep every version whose video_id is still live in YTM. Only
+            # remove entries whose video_id is no longer in the library.
+            # If NONE are live we cannot tell which is stale, and the files
+            # may be distinct releases -> keep both.
+            live_entries = [e for e in entries if e.get("youtube_id") in live_ids]
+            if not live_entries:
                 continue
-
-            # Otherwise, keep the file whose video_id is live (prefer that); if none
-            # are live, keep the newest on disk. Mark the rest for removal.
-            keep = next((e for e in entries if e.get("youtube_id") in live_ids), None)
-            if keep is None:
-                keep = max(entries, key=lambda e: expand_path(e.get("path", ""), music_dir).stat().st_mtime)
-            redundant.extend(e for e in entries if e is not keep)
+            for entry in entries:
+                if entry.get("youtube_id") not in live_ids:
+                    redundant.append(entry)
+                    handled.add(id(entry))
 
     if index_dupes:
         print(f"\n  Index: {index_dupes} duplicate content.toml entries (same path) will be dropped.")
@@ -1503,15 +2199,16 @@ def dedupe_library(apply: bool = False, config: dict | None = None) -> None:
             if not apply:
                 print("  Dry run — re-run with --apply to rewrite the index.")
                 return
-            write_content_toml(music_dir, get_local_tracks({"tracks": clean_tracks}))
+            local = get_local_tracks({"tracks": clean_tracks})
+            collapse_duplicate_entries(local, music_dir)
+            write_content_toml(music_dir, local)
             write_playlists(music_dir, load_content_toml(music_dir).get("tracks", []))
             print("  Index rewritten.")
         else:
             print("\n  No redundant copies found. Library is clean!")
         return
 
-    print(f"\n  {len(redundant)} redundant file(s) across "
-          f"{sum(1 for k, v in clusters.items() if len({expand_path(e.get('path', ''), music_dir) for e in v}) >= 2)} song(s):")
+    print(f"\n  {len(redundant)} redundant file(s):")
     for e in redundant:
         print(f"    REMOVE  {e.get('path')}  ({e.get('youtube_id')})")
 
@@ -1529,8 +2226,15 @@ def dedupe_library(apply: bool = False, config: dict | None = None) -> None:
             print(f"    FAILED {path}: {exc}")
 
     # Rebuild the index from what's left on disk + the de-duplicated entries.
-    survivors = [e for e in clean_tracks if expand_path(e.get("path", ""), music_dir).exists()]
-    write_content_toml(music_dir, get_local_tracks({"tracks": survivors}))
+    redundant_ids = {id(e) for e in redundant}
+    survivors = [
+        e for e in clean_tracks
+        if id(e) not in redundant_ids
+        and expand_path(e.get("path", ""), music_dir).exists()
+    ]
+    local = get_local_tracks({"tracks": survivors})
+    collapse_duplicate_entries(local, music_dir)
+    write_content_toml(music_dir, local)
     print("\nGenerating playlists...")
     write_playlists(music_dir, load_content_toml(music_dir).get("tracks", []))
 
@@ -1668,13 +2372,16 @@ def fix_metadata(config: dict | None = None) -> None:
             vid = track.get("youtube_id", "")
             url = f"https://music.youtube.com/watch?v={vid}" if vid and not vid.startswith("local-") else ""
             genre = ", ".join(pl_list(track))
+            title = clean_text(track.get("name")) or fp.stem
+            artist = normalize_artist(track.get("artist"))
+            album = clean_text(track.get("album"))
 
             if ext in (".ogg", ".opus"):
                 from mutagen.oggopus import OggOpus
                 audio = OggOpus(str(fp))
-                audio["title"] = track["name"]
-                audio["artist"] = track.get("artist", "")
-                audio["album"] = track.get("album", "")
+                audio["title"] = title
+                audio["artist"] = artist
+                audio["album"] = album
                 if genre:
                     audio["genre"] = genre
                 if url:
@@ -1686,10 +2393,11 @@ def fix_metadata(config: dict | None = None) -> None:
                 audio = MP4(str(fp))
                 if audio.tags is None:
                     audio.add_tags()
-                audio.tags["\xa9nam"] = track["name"]
-                audio.tags["\xa9ART"] = track.get("artist", "")
-                audio.tags["\xa9alb"] = track.get("album", "")
-                audio.tags["\xa9gen"] = genre
+                audio.tags["\xa9nam"] = title
+                audio.tags["\xa9ART"] = artist
+                audio.tags["\xa9alb"] = album
+                if genre:
+                    audio.tags["\xa9gen"] = genre
                 if url:
                     audio.tags["comment"] = url
                     audio.tags["purl"] = url
@@ -1697,9 +2405,9 @@ def fix_metadata(config: dict | None = None) -> None:
             elif ext == ".flac":
                 from mutagen.flac import FLAC
                 audio = FLAC(str(fp))
-                audio["title"] = [track["name"]]
-                audio["artist"] = [track.get("artist", "")]
-                audio["album"] = [track.get("album", "")]
+                audio["title"] = [title]
+                audio["artist"] = [artist]
+                audio["album"] = [album]
                 if genre:
                     audio["genre"] = [genre]
                 if url:
@@ -1713,9 +2421,9 @@ def fix_metadata(config: dict | None = None) -> None:
                     raise ValueError("mutagen could not identify file")
                 # Generic Vorbis-style fallback
                 if hasattr(audio, "__setitem__"):
-                    audio["title"] = track["name"]
-                    audio["artist"] = track.get("artist", "")
-                    audio["album"] = track.get("album", "")
+                    audio["title"] = title
+                    audio["artist"] = artist
+                    audio["album"] = album
                     if genre:
                         audio["genre"] = genre
                     audio.save()
@@ -1755,9 +2463,9 @@ def get_track(query: str, config: dict | None = None) -> None:
 
     print()
     for i, r in enumerate(results, 1):
-        artists = ", ".join(a.get("name", "Unknown") for a in r.get("artists", []))
-        album   = (r.get("album") or {}).get("name", "")
-        line    = f"  {i:2}. {artists} - {r.get('title', 'Unknown')}"
+        artists = artist_names(r.get("artists"))
+        album   = clean_text((r.get("album") or {}).get("name"))
+        line    = f"  {i:2}. {artists} - {clean_text(r.get('title')) or 'Unknown'}"
         if album:
             line += f"  [{album}]"
         print(line)
@@ -1819,94 +2527,18 @@ def get_track(query: str, config: dict | None = None) -> None:
             print(f"\n  [{sel}] No video ID found.")
             continue
 
-        title   = r.get("title", "Unknown")
-        artists = ", ".join(a.get("name", "Unknown") for a in r.get("artists", []))
-        album   = (r.get("album") or {}).get("name", "")
-
-        safe_artists = sanitize(artists)
-        safe_album   = sanitize(normalize_album(album or "Unknown Album"))
-        safe_title   = sanitize(title)
-        output_dir   = music_dir / safe_artists / safe_album
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        filename_base = f"{safe_artists} - {safe_title}"
-        url           = f"https://music.youtube.com/watch?v={video_id}"
+        title   = clean_text(r.get("title")) or "Unknown"
+        artists = artist_names(r.get("artists"))
+        album   = clean_text((r.get("album") or {}).get("name"))
 
         print(f"\n  [{sel}] Downloading: {artists} - {title}")
-        tmp_base = output_dir / f"_tmp_get_{video_id}"
-        cmd = [
-            "yt-dlp", "--embed-thumbnail", "--embed-metadata",
-            "--parse-metadata", f":{title}:%(title)s",
-            "--extractor-args", "youtube:player-client=web_embedded,web",
-            "--js-runtimes", "node",
-        ]
-        cookie = write_cookie_file()
-        if cookie:
-            cmd += ["--cookies", str(cookie)]
-        cmd += [
-            "--metadata", f"title={title}",
-            "--metadata", f"artist={artists}",
-            "--metadata", f"album={album}",
-            "--metadata", f"comment=https://music.youtube.com/watch?v={video_id}",
-            "--metadata", f"purl=https://music.youtube.com/watch?v={video_id}",
-            "-x", "--audio-format", "opus", "--audio-quality", "0",
-            "-w",
-            "-o", f"{tmp_base}.%(ext)s",
-            url,
-        ]
-        result = subprocess.run(cmd, capture_output=not VERBOSE, timeout=300)
-        if result.returncode != 0:
-            msg = "" if VERBOSE else f": {result.stderr.decode().strip()}"
-            print(f"  [{sel}] Download failed{msg}")
+        final_path = download_track(
+            video_id, title, artists, album, "__GET__", music_dir,
+            tmp_prefix="_tmp_get_",
+        )
+        if not final_path:
+            print(f"  [{sel}] Download failed.")
             continue
-
-        ogg_path = None
-        for ext in (".opus", ".ogg", ".webm"):
-            for p in output_dir.glob(f"_tmp_get_{video_id}{ext}*"):
-                if p.stat().st_size > 0:
-                    ogg_path = p
-                    break
-            if ogg_path:
-                break
-        if not ogg_path:
-            for ext in (".opus", ".ogg", ".webm"):
-                for p in output_dir.glob(f"_tmp_get_*{ext}*"):
-                    if p.stat().st_size > 10_000:
-                        ogg_path = p
-                        break
-                if ogg_path:
-                    break
-
-        if not ogg_path:
-            print(f"  [{sel}] Failed to find downloaded file.")
-            continue
-
-        final_path = output_dir / f"{filename_base}.ogg"
-        if ogg_path.suffix != ".ogg":
-            r2 = subprocess.run(
-                ["ffmpeg", "-y", "-i", str(ogg_path), "-c:a", "libopus", "-b:a", "256k",
-                 str(final_path)],
-                capture_output=True, timeout=300,
-            )
-            if final_path.exists() and final_path.stat().st_size > 10_000:
-                ogg_path.unlink()
-                ogg_path = final_path
-            else:
-                print(f"  [{sel}] Failed to convert file.")
-                continue
-
-        if ogg_path != final_path:
-            ogg_path.rename(final_path)
-
-        for f in output_dir.glob(f"{filename_base}.*"):
-            if f != final_path:
-                f.unlink(missing_ok=True)
-        for f in output_dir.glob("_tmp_get_*"):
-            if f.is_file() and f != final_path:
-                f.unlink(missing_ok=True)
-
-        if fix_audio_mime_type(final_path):
-            print(f"  [{sel}] Converted video/ogg to audio/ogg")
 
         print(f"  [{sel}] Saved: {final_path}")
 
@@ -1916,13 +2548,19 @@ def get_track(query: str, config: dict | None = None) -> None:
         except Exception as e:
             print(f"  [{sel}] Warning: Crop failed: {e}")
 
-        local_tracks.setdefault(video_id, []).append(make_track_entry({
-            "video_id": video_id,
-            "title":    title,
-            "artist":   artists,
-            "album":    album,
-            "playlist": "__GET__",
-        }, music_dir))
+        skey = song_key(artists, title)
+        already_indexed = any(
+            song_key(e.get("artist", ""), e.get("name", "")) == skey
+            for entries in local_tracks.values() for e in entries
+        )
+        if not already_indexed:
+            local_tracks.setdefault(video_id, []).append(make_track_entry({
+                "video_id": video_id,
+                "title":    title,
+                "artist":   artists,
+                "album":    album,
+                "playlist": "__GET__",
+            }, music_dir))
         downloaded_any = True
 
         if sel == last_sel:
@@ -1948,16 +2586,16 @@ def list_library() -> None:
 
     ytm = get_ytmusic_client()
 
-    liked = ytm.get_liked_songs(limit=10_000)
-    print(f"\nLiked Songs: {len(liked.get('tracks', []))} tracks")
+    liked = ytm.get_liked_songs(limit=10_000) or {}
+    print(f"\nLiked Songs: {len(liked.get('tracks') or [])} tracks")
 
     print("\nLibrary Playlists:")
-    playlists = ytm.get_library_playlists(limit=1000)
+    playlists = ytm.get_library_playlists(limit=1000) or []
     for playlist in playlists:
-        title = playlist.get("title", "Unknown")
+        title = clean_text(playlist.get("title")) or "Unknown"
         pid   = playlist.get("playlistId", "")
         try:
-            count = ytm.get_playlist(pid, limit=1).get("trackCount", "?")
+            count = (ytm.get_playlist(pid, limit=1) or {}).get("trackCount", "?")
         except Exception:
             count = "?"
         print(f"  {title}: {count} tracks")
@@ -1976,6 +2614,8 @@ def _config_from_args(args) -> dict | None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="YTM-Sync: Sync YouTube Music to local files")
     parser.add_argument("-v", "--verbose", action="store_true", help="Show yt-dlp progress and full error output")
+    parser.add_argument("--ytdlp-arg", action="append", default=[], metavar="ARG",
+                        help="Extra argument passed to yt-dlp (repeatable), e.g. --ytdlp-arg=--proxy=...")
     sub    = parser.add_subparsers(dest="command", required=True)
 
     p_setup = sub.add_parser("setup",    help="Set up authentication and download path")
@@ -2000,6 +2640,10 @@ def main() -> None:
     p_dedupe.add_argument("--apply", action="store_true", help="Actually remove redundant copies")
     p_dedupe.add_argument("-p", "--path", help="Music directory override")
 
+    p_repair = sub.add_parser("repair", help="Normalise 'Artist - Topic' names and consolidate duplicate folders")
+    p_repair.add_argument("--apply", action="store_true", help="Actually move files and rewrite the index")
+    p_repair.add_argument("-p", "--path", help="Music directory override")
+
     p_get = sub.add_parser("get",        help="Search and download a single track")
     p_get.add_argument("query", nargs="+", help="Search query")
     p_get.add_argument("-p", "--path",   help="Output directory override")
@@ -2008,6 +2652,7 @@ def main() -> None:
         args   = parser.parse_args()
         global VERBOSE
         VERBOSE = args.verbose
+        YTDLP_EXTRA_ARGS.extend(args.ytdlp_arg or [])
         config = _config_from_args(args)
 
         match args.command:
@@ -2021,7 +2666,8 @@ def main() -> None:
             case "fix-playlists": fix_playlists(config)
             case "fix-covers":    fix_covers(config)
             case "fix-metadata":  fix_metadata(config)
-            case "dedupe":         dedupe_library(args.apply, config)
+            case "dedupe":        dedupe_library(args.apply, config)
+            case "repair":        repair_library(args.apply, config)
             case "get":           get_track(" ".join(args.query), config)
 
     except KeyboardInterrupt:

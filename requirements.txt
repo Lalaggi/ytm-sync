@@ -1,5 +1,8 @@
-toml
-ytmusicapi
-yt-dlp-ejs
-Pillow
-mutagen
+# ytm-sync runtime dependencies
+toml>=0.10.2
+ytmusicapi>=1.12.2
+# yt-dlp handles YouTube's current SABR/PO-token changes; keep it recent.
+yt-dlp>=2026.11.23
+yt-dlp-ejs>=0.8.0
+Pillow>=10.0
+mutagen>=1.47
