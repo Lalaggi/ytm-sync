@@ -148,4 +148,4 @@ https://gitlab.com/Lalaggi/ytm-sync/-/issues
 
 ## License
 
-GPL-3.0 — see [LICENSE](LICENSE).
+GPL-3.0-or-later — see [LICENSE](LICENSE).
