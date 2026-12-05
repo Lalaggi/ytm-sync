@@ -905,6 +905,49 @@ def _downloaded_candidates(output_dir: Path, tmp_base: Path) -> list[Path]:
     return candidates
 
 
+def _restore_cover_from_video(src: Path, dst: Path) -> bool:
+    """Extract the first video frame from `src` and embed it in `dst` as cover art.
+
+    Best-effort and silent: a muxed fallback download carries its artwork as a
+    video stream, which ``ffmpeg -vn`` throws away. Returns True if a picture
+    was embedded.
+    """
+    try:
+        import base64
+        import tempfile
+        from mutagen.oggopus import OggOpus
+        from mutagen.flac import Picture
+
+        with tempfile.TemporaryDirectory() as td:
+            frame = Path(td) / "frame.jpg"
+            res = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+                 "-map", "0:v:0", "-frames:v", "1", str(frame)],
+                capture_output=True, timeout=60,
+            )
+            if res.returncode != 0 or not frame.exists() or frame.stat().st_size < 1000:
+                return False
+
+            audio = OggOpus(str(dst))
+            pic = Picture()
+            pic.mime = "image/jpeg"
+            pic.type = 3
+            pic.desc = "front cover"
+            pic.data = frame.read_bytes()
+            try:
+                from PIL import Image
+                import io as _io
+                w, h = Image.open(_io.BytesIO(pic.data)).size
+                pic.width, pic.height = w, h
+            except Exception:
+                pass
+            audio["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+            audio.save()
+            return True
+    except Exception:
+        return False
+
+
 def _finalize_audio(candidate: Path, final_path: Path) -> bool:
     """Move/convert a downloaded file to the canonical .ogg path."""
     try:
@@ -915,6 +958,8 @@ def _finalize_audio(candidate: Path, final_path: Path) -> bool:
             return True
 
         # A muxed/webm fallback is not an Ogg file — remux/convert it.
+        # NOTE: `-vn` drops any video stream, which for a muxed fallback can be
+        # the only copy of the cover art. Carry the picture across if present.
         result = subprocess.run(
             ["ffmpeg", "-y", "-i", str(candidate), "-vn", "-c:a", "libopus",
              "-b:a", "192k", str(final_path)],
@@ -923,6 +968,10 @@ def _finalize_audio(candidate: Path, final_path: Path) -> bool:
         if result.returncode != 0 or not final_path.exists() or final_path.stat().st_size < 1000:
             final_path.unlink(missing_ok=True)
             return False
+
+        # ffmpeg's -vn discarded the video stream; put the cover back so a
+        # fallback download doesn't end up with no artwork at all.
+        _restore_cover_from_video(candidate, final_path)
         candidate.unlink(missing_ok=True)
         return True
     except OSError:
@@ -1209,14 +1258,30 @@ def crop_cover_art(filepath: Path) -> bool:
                 if pic.type == 3:
                     img  = Image.open(io.BytesIO(pic.data))
                     w, h = img.size
+                    fmt  = (img.format or "PNG").upper()
+                    if fmt == "WEBP":
+                        fmt = "PNG"
                     if w != h:
                         size = min(w, h)
                         left = (w - size) // 2
                         top  = (h - size) // 2
+                        img  = img.crop((left, top, left + size, top + size))
                         out  = io.BytesIO()
-                        img.crop((left, top, left + size, top + size)).save(out, format="PNG")
+                        img.save(out, format=fmt)
                         pic.data = out.getvalue()
-                        changed  = True
+                        w, h = img.size
+                        changed = True
+                    # Players trust the declared MIME type and pixel dimensions in
+                    # the FLAC picture block over the actual payload. Leaving a
+                    # stale 1280x720 header on 720x720 bytes is what made Jellyfin
+                    # and Navidrome render covers letterboxed / uncropped.
+                    mime = "image/jpeg" if fmt in ("JPEG", "JPG") else f"image/{fmt.lower()}"
+                    if pic.mime != mime:
+                        pic.mime = mime
+                        changed = True
+                    if (pic.width, pic.height) != (w, h):
+                        pic.width, pic.height = w, h
+                        changed = True
                 new_pics.append(base64.b64encode(pic.write()).decode("ascii"))
             if changed:
                 audio["metadata_block_picture"] = new_pics
@@ -1260,15 +1325,22 @@ def crop_cover_art(filepath: Path) -> bool:
                     continue
                 img  = Image.open(io.BytesIO(pic.data))
                 w, h = img.size
-                if w == h:
-                    continue
-                size = min(w, h)
-                left = (w - size) // 2
-                top  = (h - size) // 2
-                out  = io.BytesIO()
-                img.crop((left, top, left + size, top + size)).save(out, format="JPEG")
-                pic.data = out.getvalue()
-                changed  = True
+                if w != h:
+                    size = min(w, h)
+                    left = (w - size) // 2
+                    top  = (h - size) // 2
+                    img  = img.crop((left, top, left + size, top + size))
+                    out  = io.BytesIO()
+                    img.save(out, format="JPEG")
+                    pic.data = out.getvalue()
+                    w, h = img.size
+                    changed = True
+                if pic.mime != "image/jpeg":
+                    pic.mime = "image/jpeg"
+                    changed = True
+                if (pic.width, pic.height) != (w, h):
+                    pic.width, pic.height = w, h
+                    changed = True
             if changed:
                 audio.save()
             return changed
@@ -2265,6 +2337,79 @@ def _current_ytm_ids() -> set[str] | None:
         return None
 
 
+def write_folder_cover(filepath: Path) -> bool:
+    """Write a folder-level cover.jpg next to the track, if one is missing.
+
+    Jellyfin and Navidrome both fall back to ``cover.*``/``folder.*`` in the
+    album folder before reading embedded art. Writing that file means an album
+    still shows artwork even when a track's embedded picture is broken or was
+    stripped by a re-encode. Returns True if a file was created.
+    """
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        return False
+
+    folder = filepath.parent
+    for existing in folder.glob("cover.*"):
+        if existing.is_file() and existing.stat().st_size > 1000:
+            return False
+
+    ext = filepath.suffix.lower()
+    data = None
+    try:
+        if ext in (".ogg", ".opus"):
+            import base64
+            import mutagen
+            from mutagen.flac import Picture
+            audio = mutagen.File(str(filepath))
+            if audio is None:
+                return False
+            for b64 in audio.get("metadata_block_picture", []):
+                pic = Picture(base64.b64decode(b64))
+                if pic.type == 3:
+                    data = pic.data
+                    break
+        elif ext == ".flac":
+            from mutagen.flac import FLAC
+            for pic in FLAC(str(filepath)).pictures:
+                if pic.type == 3:
+                    data = pic.data
+                    break
+        elif ext == ".m4a":
+            from mutagen.mp4 import MP4
+            covers = MP4(str(filepath)).tags.get("covr", [])
+            if covers:
+                data = bytes(covers[0])
+        elif ext == ".mp3":
+            from mutagen.id3 import ID3
+            for key in ID3(str(filepath)).keys():
+                if key.startswith("APIC"):
+                    data = ID3(str(filepath))[key].data
+                    break
+    except Exception:
+        return False
+
+    if not data:
+        return False
+
+    try:
+        img = Image.open(io.BytesIO(data))
+        w, h = img.size
+        if w != h:
+            size = min(w, h)
+            left = (w - size) // 2
+            top  = (h - size) // 2
+            img = img.crop((left, top, left + size, top + size))
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        img.save(folder / "cover.jpg", format="JPEG", quality=92)
+        return True
+    except Exception:
+        return False
+
+
 def fix_covers(config: dict | None = None) -> None:
     """Crop cover art to 1:1 for all tracks in the library."""
     if config is None:
@@ -2288,7 +2433,10 @@ def fix_covers(config: dict | None = None) -> None:
             skipped += 1
             continue
         try:
-            if crop_cover_art(fp):
+            changed = crop_cover_art(fp)
+            if write_folder_cover(fp):
+                print(f"    Wrote folder cover: {fp.parent.name}/cover.jpg")
+            if changed:
                 cropped += 1
                 print(f"    Cropped: {fp.name}")
             else:
